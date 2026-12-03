@@ -1,6 +1,13 @@
 import * as vscode from "vscode"
 import { validAutocompleteModel, validAutocompleteProvider } from "../../shared/autocomplete-models"
 
+export type Mode = "fim" | "nesweep" | "hybrid"
+
+/** Unknown or unset values fall back to NESweep, the VS Next default. */
+export function parseMode(value: unknown): Mode {
+  return value === "fim" || value === "hybrid" ? value : "nesweep"
+}
+
 type Message = {
   type: string
 }
@@ -27,6 +34,7 @@ export function buildAutocompleteSettingsMessage() {
       enableAutoTrigger: config.get<boolean>("enableAutoTrigger", true),
       enableSmartInlineTaskKeybinding: config.get<boolean>("enableSmartInlineTaskKeybinding", false),
       enableChatAutocomplete: config.get<boolean>("enableChatAutocomplete", false),
+      mode: parseMode(config.get<string>("mode")),
       provider: config.get<string>("provider") ?? null,
       model: config.get<string>("model") ?? null,
     },
@@ -57,6 +65,7 @@ export function validAutocompleteSetting(key: string, value: unknown) {
   if (key === "enableAutoTrigger") return typeof value === "boolean"
   if (key === "enableSmartInlineTaskKeybinding") return typeof value === "boolean"
   if (key === "enableChatAutocomplete") return typeof value === "boolean"
+  if (key === "mode") return value === "fim" || value === "nesweep" || value === "hybrid"
 
   return false
 }

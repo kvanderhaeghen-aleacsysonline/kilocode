@@ -9,6 +9,9 @@ import { AutocompleteTelemetry } from "./classic-auto-complete/AutocompleteTelem
 import type { KiloConnectionService } from "../cli-backend"
 import { hasValidCredentials } from "./fim"
 import { DEFAULT_AUTOCOMPLETE_MODEL, getAutocompleteModel } from "../../shared/autocomplete-models"
+import { createNesweep } from "./nesweep/index"
+import { disableCopilotSuggestions, registerCopilotCheck } from "./nesweep/copilot-check"
+import { parseMode, type Mode } from "./settings"
 
 const CONFIG_SECTION = "kilo-code.new.autocomplete"
 
@@ -20,6 +23,7 @@ export interface AutocompleteServiceSettings {
   enableAutoTrigger?: boolean
   enableSmartInlineTaskKeybinding?: boolean
   enableChatAutocomplete?: boolean
+  mode?: Mode
   provider?: string
   model?: string
   snoozeUntil?: number
@@ -32,6 +36,7 @@ function readSettings(): AutocompleteServiceSettings {
     enableAutoTrigger: config.get<boolean>("enableAutoTrigger") ?? true,
     enableSmartInlineTaskKeybinding: config.get<boolean>("enableSmartInlineTaskKeybinding") ?? true,
     enableChatAutocomplete: config.get<boolean>("enableChatAutocomplete") ?? true,
+    mode: parseMode(config.get<string>("mode")),
     provider: info.providerID,
     model: info.modelID,
     snoozeUntil: config.get<number>("snoozeUntil"),
@@ -66,6 +71,9 @@ export class AutocompleteServiceManager {
   public readonly codeActionProvider: AutocompleteCodeActionProvider
   public readonly inlineCompletionProvider: AutocompleteInlineCompletionProvider
   private inlineCompletionProviderDisposable: vscode.Disposable | null = null
+  private nesweep: vscode.Disposable | null = null
+  private copilotCheck: vscode.Disposable | null = null
+  private registeredMode: Mode | null = null
   private unsubscribeState: (() => void) | null = null
   private unsubscribeEvent: (() => void) | null = null
   private readonly config: vscode.Disposable
@@ -142,24 +150,36 @@ export class AutocompleteServiceManager {
 
   /**
    * Ensure the inline completion provider registration matches the current settings.
-   * Only disposes/re-registers when the desired state actually changes, avoiding
-   * unnecessary churn that can break VS Code's provider tracking during startup races.
+   * Only disposes/re-registers when the desired state (engine mode or off) actually changes,
+   * avoiding unnecessary churn that can break VS Code's provider tracking during startup races.
+   * Exactly one engine (FIM or NESweep; hybrid = NESweep jump edits only) is registered at any time.
    */
   private async ensureInlineCompletionProviderRegistration() {
     const shouldBeRegistered = (this.settings?.enableAutoTrigger ?? false) && !this.isSnoozed()
-    const isRegistered = this.inlineCompletionProviderDisposable !== null
-    if (shouldBeRegistered === isRegistered) return
+    const desired = shouldBeRegistered ? (this.settings?.mode ?? "nesweep") : null
+    if (desired === this.registeredMode) return
 
-    if (!shouldBeRegistered) {
-      this.inlineCompletionProviderDisposable!.dispose()
-      this.inlineCompletionProviderDisposable = null
-      return
+    this.disposeEngines()
+    this.registeredMode = desired
+
+    if (desired === "fim") {
+      this.inlineCompletionProviderDisposable = vscode.languages.registerInlineCompletionItemProvider(
+        selector(),
+        this.inlineCompletionProvider,
+      )
+    } else if (desired) {
+      this.copilotCheck = registerCopilotCheck(this.context, desired === "hybrid")
+      this.nesweep = createNesweep(this.context, desired === "hybrid")
     }
+  }
 
-    this.inlineCompletionProviderDisposable = vscode.languages.registerInlineCompletionItemProvider(
-      selector(),
-      this.inlineCompletionProvider,
-    )
+  private disposeEngines() {
+    this.inlineCompletionProviderDisposable?.dispose()
+    this.inlineCompletionProviderDisposable = null
+    this.nesweep?.dispose()
+    this.nesweep = null
+    this.copilotCheck?.dispose()
+    this.copilotCheck = null
   }
 
   public async disable() {
@@ -231,6 +251,12 @@ export class AutocompleteServiceManager {
   public async codeSuggestion() {
     const editor = vscode.window.activeTextEditor
     if (!editor) {
+      return
+    }
+
+    // NESweep is a regular inline provider, so the native trigger is enough.
+    if (this.registeredMode === "nesweep" || this.registeredMode === "hybrid") {
+      await vscode.commands.executeCommand("editor.action.inlineSuggest.trigger")
       return
     }
 
@@ -339,7 +365,8 @@ export class AutocompleteServiceManager {
     }
 
     this.statusBar?.update({
-      enabled: this.settings?.enableAutoTrigger,
+      // NESweep has its own status bar item.
+      enabled: this.settings?.enableAutoTrigger && this.settings.mode === "fim",
       snoozed: this.isSnoozed(),
       model: this.getCurrentModelName(),
       provider: this.getCurrentProviderName(),
@@ -357,7 +384,7 @@ export class AutocompleteServiceManager {
     const response = await vscode.window.showErrorMessage(message, disableCopilot, disableInlineAssist)
 
     if (response === disableCopilot) {
-      await vscode.commands.executeCommand("github.copilot.completions.disable")
+      await disableCopilotSuggestions()
     } else if (response === disableInlineAssist) {
       await vscode.commands.executeCommand("kilo-code.new.autocomplete.disable")
     }
@@ -381,11 +408,9 @@ export class AutocompleteServiceManager {
     this.unsubscribeEvent = null
     this.config.dispose()
 
-    // Dispose inline completion provider registration
-    if (this.inlineCompletionProviderDisposable) {
-      this.inlineCompletionProviderDisposable.dispose()
-      this.inlineCompletionProviderDisposable = null
-    }
+    // Dispose registered engine (FIM provider or NESweep)
+    this.disposeEngines()
+    this.registeredMode = null
 
     // Dispose inline completion provider resources
     this.inlineCompletionProvider.dispose()

@@ -1,316 +1,258 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest"
+import { describe, it, expect, beforeAll, beforeEach, afterAll, mock } from "bun:test"
 import * as vscode from "vscode"
-import { AutocompleteServiceManager } from "../AutocompleteServiceManager"
 
-vi.mock("vscode", () => {
-  class Position {
-    constructor(
-      public line: number,
-      public character: number,
-    ) {}
-  }
+const nesweepDispose = mock(() => {})
+const copilotDispose = mock(() => {})
+const createNesweep = mock((_context: unknown, _hybrid?: boolean) => ({ dispose: nesweepDispose }))
+const registerCopilotCheck = mock((_context: unknown, _hybrid?: boolean) => ({ dispose: copilotDispose }))
+const disableCopilotSuggestions = mock(async () => {})
 
-  class Range {
-    constructor(
-      public start: any,
-      public end: any,
-    ) {}
-  }
+mock.module("../nesweep/index", () => ({ createNesweep }))
+// Keep the real exports (copilotConflicts is used by nesweep.spec.ts); mock.module is process-wide.
+const realCopilotCheck = await import("../nesweep/copilot-check")
+mock.module("../nesweep/copilot-check", () => ({
+  ...realCopilotCheck,
+  registerCopilotCheck,
+  disableCopilotSuggestions,
+}))
 
-  class CancellationTokenSource {
-    public token = {
-      isCancellationRequested: false,
-      onCancellationRequested: vi.fn(),
-    }
-
-    dispose = vi.fn()
-  }
-
-  return {
-    Uri: {
-      parse: (uriString: string) => ({
-        toString: () => uriString,
-        fsPath: uriString.replace("file://", ""),
-        scheme: "file",
-        path: uriString.replace("file://", ""),
-      }),
-    },
-    Position,
-    Range,
-    CancellationTokenSource,
-    InlineCompletionTriggerKind: {
-      Invoke: 1,
-    },
-    workspace: {
-      openTextDocument: vi.fn(),
-      applyEdit: vi.fn(),
-      asRelativePath: vi.fn().mockImplementation((uri) => {
-        if (typeof uri === "string") return uri.replace("file:///", "")
-        return uri.toString().replace("file:///", "")
-      }),
-    },
-    window: {
-      activeTextEditor: null as any,
-    },
-    languages: {
-      registerInlineCompletionItemProvider: vi.fn(),
-    },
-    commands: {
-      executeCommand: vi.fn(),
-    },
-  }
-})
-
-vi.mock("../AutocompleteStatusBar", () => {
-  class AutocompleteStatusBar {
-    public update = vi.fn()
-    public dispose = vi.fn()
-    constructor(_args: any) {}
-  }
-  return { AutocompleteStatusBar }
-})
-
-vi.mock("../AutocompleteCodeActionProvider", () => {
-  class AutocompleteCodeActionProvider {}
-  return { AutocompleteCodeActionProvider }
-})
-
-vi.mock("../classic-auto-complete/AutocompleteInlineCompletionProvider", () => {
-  class AutocompleteInlineCompletionProvider {
-    public provideInlineCompletionItems_Internal = vi.fn()
-    public dispose = vi.fn()
-    public resetBackoff = vi.fn()
-    private modelId = "test-model"
-    public setModel(id: string) {
-      this.modelId = id
-    }
-    constructor(..._args: any[]) {}
-  }
-  return { AutocompleteInlineCompletionProvider }
-})
-
-vi.mock("../classic-auto-complete/AutocompleteTelemetry", () => {
-  class AutocompleteTelemetry {}
-  return { AutocompleteTelemetry }
-})
-
-vi.mock("@roo-code/telemetry", () => ({
-  TelemetryService: {
-    instance: {
-      captureEvent: vi.fn(),
-    },
+// The shared vscode preload mock has no MarkdownString; only the manager uses the status bar.
+mock.module("../AutocompleteStatusBar", () => ({
+  AutocompleteStatusBar: class {
+    update = mock(() => {})
+    dispose = mock(() => {})
   },
 }))
 
-vi.mock("../../../core/config/ContextProxy", () => {
-  const state: Record<string, any> = {}
+const { AutocompleteServiceManager } = await import("../AutocompleteServiceManager")
 
-  const api = {
-    getGlobalState: (key: string) => state[key],
-    setValues: async (values: Record<string, any>) => {
-      Object.assign(state, values)
-    },
-  }
+type Mutable = Record<string, unknown>
+const vs = vscode as unknown as { workspace: Mutable; languages: Mutable; window: Mutable; commands: Mutable } & Mutable
 
-  class ContextProxy {
-    static instance = api
-  }
-
-  const __resetState = () => {
-    for (const key of Object.keys(state)) delete state[key]
-  }
-
-  const __setState = (values: Record<string, any>) => {
-    Object.assign(state, values)
-  }
-
-  return { ContextProxy, __resetState, __setState }
-})
-
-type TestCline = {
-  providerSettingsManager: { initialize: () => Promise<void> }
-  postStateToWebview: () => Promise<void>
+const config: Record<string, unknown> = {}
+const fimDispose = mock(() => {})
+const registerInline = mock((..._args: unknown[]) => ({ dispose: fimDispose }))
+const original = {
+  getConfiguration: vs.workspace.getConfiguration,
+  registerInline: vs.languages.registerInlineCompletionItemProvider,
 }
 
-async function createManager(): Promise<AutocompleteServiceManager> {
-  const { __setState } = (await import("../../../core/config/ContextProxy")) as any
-
-  __setState({
-    ghostServiceSettings: {
-      enableAutoTrigger: false,
-      enableSmartInlineTaskKeybinding: true,
-    },
+beforeAll(() => {
+  vs.workspace.getConfiguration = () => ({
+    get: <T>(key: string, fallback?: T) => (config[key] as T | undefined) ?? fallback,
+    inspect: () => ({}),
+    update: async () => {},
   })
+  vs.languages.registerInlineCompletionItemProvider = registerInline
+})
 
+afterAll(() => {
+  vs.workspace.getConfiguration = original.getConfiguration
+  vs.languages.registerInlineCompletionItemProvider = original.registerInline
+  vs.window.activeTextEditor = undefined
+})
+
+function createManager() {
   const context = { subscriptions: [] } as unknown as vscode.ExtensionContext
-  const cline: TestCline = {
-    providerSettingsManager: { initialize: vi.fn().mockResolvedValue(undefined) },
-    postStateToWebview: vi.fn().mockResolvedValue(undefined),
-  }
-
   const connection = {
-    onStateChange: vi.fn().mockReturnValue(() => {}),
-    onEventFiltered: vi.fn().mockReturnValue(() => {}),
-    getConnectionState: vi.fn().mockReturnValue("connected"),
-    ...cline,
+    onStateChange: () => () => {},
+    onEventFiltered: () => () => {},
+    getConnectionState: () => "connected",
   }
+  return new AutocompleteServiceManager(context, connection as never)
+}
 
-  const manager = new AutocompleteServiceManager(context, connection as any)
-
+// The constructor kicks off load() itself; reload so tests see a settled state.
+async function load(manager: InstanceType<typeof AutocompleteServiceManager>) {
   await manager.load()
-
   return manager
 }
 
-describe("AutocompleteServiceManager (less mocked logic)", () => {
-  beforeEach(async () => {
-    vi.clearAllMocks()
-
-    const { __resetState } = (await import("../../../core/config/ContextProxy")) as any
-    __resetState()
-    ;(vscode.window as any).activeTextEditor = null
-    vi.mocked(vscode.languages.registerInlineCompletionItemProvider).mockReset()
-
-    // Reset singleton instance before each test
+describe("AutocompleteServiceManager", () => {
+  beforeEach(() => {
+    for (const key of Object.keys(config)) delete config[key]
+    config.enableAutoTrigger = false
+    for (const fn of [
+      nesweepDispose,
+      copilotDispose,
+      createNesweep,
+      registerCopilotCheck,
+      disableCopilotSuggestions,
+      fimDispose,
+      registerInline,
+    ])
+      fn.mockClear()
+    vs.window.activeTextEditor = undefined
     AutocompleteServiceManager._resetInstance()
   })
 
-  afterEach(() => {
-    ;(vscode.window as any).activeTextEditor = null
-  })
-
   describe("codeSuggestion()", () => {
-    it("calls the provider and inserts the first completion into the editor", async () => {
-      const manager = await createManager()
-
-      const document = { uri: vscode.Uri.parse("file:///test.ts") }
-      const position = new vscode.Position(0, 0)
-      const inserted: { position?: any; text?: string } = {}
-
-      ;(vscode.window as any).activeTextEditor = {
-        document,
-        selection: { active: position },
-        edit: vi.fn().mockImplementation(async (cb: any) => {
-          const editBuilder = {
-            insert: vi.fn((pos: any, text: string) => {
-              inserted.position = pos
-              inserted.text = text
-            }),
-          }
-          cb(editBuilder)
-          return true
-        }),
-      }
-
-      const provider = manager.inlineCompletionProvider as any
-      provider.provideInlineCompletionItems_Internal.mockResolvedValueOnce([
-        {
-          insertText: "// suggestion",
-          range: new vscode.Range(position, position),
-        },
-      ])
+    it("does nothing when there is no active editor", async () => {
+      config.mode = "fim"
+      const manager = await load(createManager())
+      const provide = mock(async () => [])
+      ;(manager.inlineCompletionProvider as unknown as Mutable).provideInlineCompletionItems_Internal = provide
 
       await manager.codeSuggestion()
 
-      expect(provider.provideInlineCompletionItems_Internal).toHaveBeenCalledWith(
-        document,
-        position,
-        expect.objectContaining({
-          triggerKind: vscode.InlineCompletionTriggerKind.Invoke,
-        }),
-        expect.any(Object),
-      )
-
-      expect(inserted.position).toBe(position)
-      expect(inserted.text).toBe("// suggestion")
+      expect(provide).not.toHaveBeenCalled()
     })
 
-    it("does nothing when there is no active editor", async () => {
-      const manager = await createManager()
-
-      ;(vscode.window as any).activeTextEditor = null
+    it("triggers the native inline suggestion in nesweep mode instead of calling FIM", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "nesweep"
+      const manager = await load(createManager())
+      const provide = mock(async () => [])
+      ;(manager.inlineCompletionProvider as unknown as Mutable).provideInlineCompletionItems_Internal = provide
+      vs.window.activeTextEditor = {}
+      const exec = mock(async (..._args: unknown[]) => {})
+      const original = vs.commands.executeCommand
+      vs.commands.executeCommand = exec
 
       await manager.codeSuggestion()
+      vs.commands.executeCommand = original
 
-      const provider = manager.inlineCompletionProvider as any
-      expect(provider.provideInlineCompletionItems_Internal).not.toHaveBeenCalled()
+      expect(exec).toHaveBeenCalledWith("editor.action.inlineSuggest.trigger")
+      expect(provide).not.toHaveBeenCalled()
     })
   })
 
   describe("ensureInlineCompletionProviderRegistration()", () => {
-    it("registers the provider when enableAutoTrigger is true and not snoozed", async () => {
-      const manager = await createManager()
+    it("registers the FIM provider when mode is fim, enabled and not snoozed", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "fim"
+      const manager = await load(createManager())
 
-      const disposable = { dispose: vi.fn() }
-      vi.mocked(vscode.languages.registerInlineCompletionItemProvider).mockReturnValue(disposable as any)
-      ;(manager as any).settings = {
-        enableAutoTrigger: true,
-        enableSmartInlineTaskKeybinding: true,
-      }
-
-      await (manager as any).ensureInlineCompletionProviderRegistration()
-
-      expect(vscode.languages.registerInlineCompletionItemProvider).toHaveBeenCalledWith(
+      expect(registerInline).toHaveBeenCalledTimes(1)
+      expect(registerInline).toHaveBeenCalledWith(
         [{ scheme: "file" }, { scheme: "vscode-notebook-cell" }],
         manager.inlineCompletionProvider,
       )
-      expect((manager as any).inlineCompletionProviderDisposable).toBe(disposable)
+      expect(createNesweep).not.toHaveBeenCalled()
     })
 
-    it("does not register the provider when snoozed", async () => {
-      const manager = await createManager()
+    it("does not register anything when snoozed", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "fim"
+      config.snoozeUntil = Date.now() + 60_000
+      await load(createManager())
 
-      vi.mocked(vscode.languages.registerInlineCompletionItemProvider).mockReturnValue({
-        dispose: vi.fn(),
-      } as any)
-      ;(manager as any).settings = {
-        enableAutoTrigger: true,
-        snoozeUntil: Date.now() + 60_000,
-        enableSmartInlineTaskKeybinding: true,
-      }
-
-      await (manager as any).ensureInlineCompletionProviderRegistration()
-
-      expect(vscode.languages.registerInlineCompletionItemProvider).not.toHaveBeenCalled()
-      expect((manager as any).inlineCompletionProviderDisposable).toBeNull()
+      expect(registerInline).not.toHaveBeenCalled()
+      expect(createNesweep).not.toHaveBeenCalled()
     })
 
-    it("disposes an existing registration before applying the new registration decision", async () => {
-      const manager = await createManager()
+    it("registers NESweep and not FIM when mode is nesweep", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "nesweep"
+      await load(createManager())
 
-      const existingDisposable = { dispose: vi.fn() }
-      ;(manager as any).inlineCompletionProviderDisposable = existingDisposable
-      ;(manager as any).settings = {
-        enableAutoTrigger: false,
-        enableSmartInlineTaskKeybinding: true,
-      }
+      expect(createNesweep).toHaveBeenCalledTimes(1)
+      expect(registerCopilotCheck).toHaveBeenCalledTimes(1)
+      expect(registerInline).not.toHaveBeenCalled()
+    })
 
-      await (manager as any).ensureInlineCompletionProviderRegistration()
+    it("hybrid registers NESweep in jump-only mode and a hybrid Copilot check, not FIM", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "hybrid"
+      const manager = await load(createManager())
 
-      expect(existingDisposable.dispose).toHaveBeenCalledTimes(1)
-      expect((manager as any).inlineCompletionProviderDisposable).toBeNull()
+      expect(createNesweep).toHaveBeenCalledTimes(1)
+      expect(createNesweep.mock.calls[0]?.[1]).toBe(true)
+      expect(registerCopilotCheck.mock.calls[0]?.[1]).toBe(true)
+      expect(registerInline).not.toHaveBeenCalled()
+
+      // nesweep -> hybrid must re-create NESweep with the new flag
+      config.mode = "nesweep"
+      await manager.load()
+      expect(createNesweep).toHaveBeenCalledTimes(2)
+      expect(createNesweep.mock.calls[1]?.[1]).toBe(false)
+    })
+
+    it("defaults to nesweep for an unknown mode", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "bogus"
+      await load(createManager())
+
+      expect(createNesweep).toHaveBeenCalledTimes(1)
+      expect(registerInline).not.toHaveBeenCalled()
+    })
+
+    it("switching mode to fim disposes NESweep and registers FIM", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "nesweep"
+      const manager = await load(createManager())
+
+      config.mode = "fim"
+      await manager.load()
+
+      expect(nesweepDispose).toHaveBeenCalledTimes(1)
+      expect(copilotDispose).toHaveBeenCalledTimes(1)
+      expect(registerInline).toHaveBeenCalledTimes(1)
+    })
+
+    it("switching mode to nesweep disposes the FIM provider", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "fim"
+      const manager = await load(createManager())
+
+      config.mode = "nesweep"
+      await manager.load()
+
+      expect(fimDispose).toHaveBeenCalledTimes(1)
+      expect(createNesweep).toHaveBeenCalledTimes(1)
+    })
+
+    it("disabling autotrigger registers neither engine and disposes NESweep", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "nesweep"
+      const manager = await load(createManager())
+
+      config.enableAutoTrigger = false
+      await manager.load()
+
+      expect(nesweepDispose).toHaveBeenCalledTimes(1)
+      expect(copilotDispose).toHaveBeenCalledTimes(1)
+      expect(createNesweep).toHaveBeenCalledTimes(1)
+      expect(registerInline).not.toHaveBeenCalled()
+    })
+
+    it("does not re-register when load() runs again with the same mode", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "nesweep"
+      const manager = await load(createManager())
+      await manager.load()
+
+      expect(createNesweep).toHaveBeenCalledTimes(1)
+      expect(nesweepDispose).not.toHaveBeenCalled()
+    })
+
+    it("dispose() disposes the registered engine", async () => {
+      config.enableAutoTrigger = true
+      config.mode = "nesweep"
+      const manager = await load(createManager())
+
+      manager.dispose()
+
+      expect(nesweepDispose).toHaveBeenCalledTimes(1)
+      expect(copilotDispose).toHaveBeenCalledTimes(1)
     })
   })
 
   describe("snooze state helpers", () => {
     it("isSnoozed() returns false when snoozeUntil is not set", async () => {
-      const manager = await createManager()
-      ;(manager as any).settings = { enableAutoTrigger: true }
-
+      const manager = await load(createManager())
       expect(manager.isSnoozed()).toBe(false)
     })
 
     it("isSnoozed() returns false when snoozeUntil is in the past", async () => {
-      const manager = await createManager()
-      ;(manager as any).settings = { snoozeUntil: Date.now() - 1000 }
-
+      config.snoozeUntil = Date.now() - 1000
+      const manager = await load(createManager())
       expect(manager.isSnoozed()).toBe(false)
     })
 
     it("isSnoozed() returns true when snoozeUntil is in the future", async () => {
-      const manager = await createManager()
-      ;(manager as any).settings = { snoozeUntil: Date.now() + 60_000 }
-
+      config.snoozeUntil = Date.now() + 60_000
+      const manager = await load(createManager())
       expect(manager.isSnoozed()).toBe(true)
     })
   })

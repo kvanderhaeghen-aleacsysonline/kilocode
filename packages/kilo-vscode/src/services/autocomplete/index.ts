@@ -3,6 +3,7 @@ import { AutocompleteServiceManager } from "./AutocompleteServiceManager"
 import { ensureBackendForAutocomplete } from "./ensure-backend"
 import { migrateDefaultAutocompleteSettings } from "./migrate-default"
 import type { KiloConnectionService } from "../cli-backend"
+import { stopModelServer } from "./nesweep/model-server"
 
 export const registerAutocompleteProvider = async (
   context: vscode.ExtensionContext,
@@ -49,6 +50,7 @@ export const registerAutocompleteProvider = async (
       await autocompleteManager.disable()
     }),
   )
+  context.subscriptions.push(vscode.commands.registerCommand("vsNext.stopModelServer", () => stopModelServer()))
 
   // Register AutocompleteServiceManager Code Actions
   context.subscriptions.push(

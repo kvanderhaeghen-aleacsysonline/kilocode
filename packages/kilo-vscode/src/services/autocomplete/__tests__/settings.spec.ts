@@ -88,4 +88,18 @@ describe("autocomplete settings", () => {
 
     expect(validAutocompleteSetting("enableAutoTrigger", "true")).toBe(false)
   })
+
+  it("exposes the engine mode, defaulting to nesweep, and validates it", async () => {
+    const { buildAutocompleteSettingsMessage, validAutocompleteSetting } = await import("../settings")
+
+    expect(buildAutocompleteSettingsMessage().settings.mode).toBe("nesweep")
+    state.set("mode", "fim")
+    expect(buildAutocompleteSettingsMessage().settings.mode).toBe("fim")
+    expect(validAutocompleteSetting("mode", "fim")).toBe(true)
+    expect(validAutocompleteSetting("mode", "nesweep")).toBe(true)
+    state.set("mode", "hybrid")
+    expect(buildAutocompleteSettingsMessage().settings.mode).toBe("hybrid")
+    expect(validAutocompleteSetting("mode", "hybrid")).toBe(true)
+    expect(validAutocompleteSetting("mode", "other")).toBe(false)
+  })
 })

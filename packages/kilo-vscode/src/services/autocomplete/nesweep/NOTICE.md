@@ -1,0 +1,1 @@
+Code in this folder is copied from https://github.com/sr-tream/vscode-nes (commit cddda9326264c570a8832c026ca63e9745f2d057), itself a fork of https://github.com/sweepai/vscode-nes. Licensed AGPL-3.0-or-later (see LICENSE). Changes: import paths rewritten; activate.ts replaced by index.ts.
